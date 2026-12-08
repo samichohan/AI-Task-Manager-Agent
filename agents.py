@@ -8,7 +8,7 @@ from tools import add_task, view_completed_tasks, view_tasks, complete_task
 load_dotenv()
 
 # LLM Setup ---> Brain of the agent
-llm = ChatGroq(model="llama-3.3-70b-versatile")
+llm = ChatGroq(model="openai/gpt-oss-120b")
 
 # Tools List
 tools = [add_task, view_tasks, complete_task, view_completed_tasks]
