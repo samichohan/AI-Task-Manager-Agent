@@ -28,26 +28,33 @@ _turn_mutated_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _db_path_var: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_db_path", default=DEFAULT_DB_PATH
 )
+_user_id_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "current_user_id", default=None
+)
 
 
 def set_request_context(
-    request_id: str | None, db_path: str = DEFAULT_DB_PATH
-) -> tuple[contextvars.Token, contextvars.Token, contextvars.Token]:
-    """Bind request_id, turn mutation flag, and db_path for the current execution."""
+    request_id: str | None,
+    db_path: str = DEFAULT_DB_PATH,
+    user_id: int | None = None,
+) -> tuple[contextvars.Token, contextvars.Token, contextvars.Token, contextvars.Token]:
+    """Bind request_id, turn mutation flag, db_path, and user_id for the current execution."""
     t1 = _request_id_var.set(request_id)
     t2 = _turn_mutated_var.set(False)
     t3 = _db_path_var.set(db_path)
-    return t1, t2, t3
+    t4 = _user_id_var.set(user_id)
+    return t1, t2, t3, t4
 
 
 def reset_request_context(
-    tokens: tuple[contextvars.Token, contextvars.Token, contextvars.Token],
+    tokens: tuple[contextvars.Token, contextvars.Token, contextvars.Token, contextvars.Token],
 ) -> None:
     """Restore previous request context."""
-    t1, t2, t3 = tokens
+    t1, t2, t3, t4 = tokens
     _request_id_var.reset(t1)
     _turn_mutated_var.reset(t2)
     _db_path_var.reset(t3)
+    _user_id_var.reset(t4)
 
 
 def format_task_line(t: dict[str, Any]) -> str:
@@ -88,6 +95,7 @@ def create_task_action(
         priority=priority,
         reminder_at=reminder_at,
         request_id=active_req_id,
+        user_id=_user_id_var.get(),
         db_path=active_db,
     )
     _turn_mutated_var.set(True)
@@ -131,6 +139,7 @@ def view_tasks(query: str = "") -> str:
         completed=False,
         deadline_filter=deadline_filter,
         search=search,
+        user_id=_user_id_var.get(),
         db_path=active_db,
     )
     if not tasks:
@@ -153,7 +162,12 @@ def complete_task(task_id: str) -> str:
     except ValueError:
         return "Please provide a valid numeric task ID."
 
-    res = complete_task_db(numeric_id, request_id=active_req_id, db_path=active_db)
+    res = complete_task_db(
+        numeric_id,
+        request_id=active_req_id,
+        user_id=_user_id_var.get(),
+        db_path=active_db,
+    )
     if not res["found"]:
         return f"Task ID {numeric_id} not found."
     _turn_mutated_var.set(True)
@@ -177,7 +191,12 @@ def update_task(
     try:
         numeric_id = int(str(task_id).strip())
     except ValueError:
-        found = find_task_by_query(str(task_id), completed=False, db_path=active_db)
+        found = find_task_by_query(
+            str(task_id),
+            completed=False,
+            user_id=_user_id_var.get(),
+            db_path=active_db,
+        )
         if not found:
             return f"Could not find task matching '{task_id}'."
         numeric_id = found["id"]
@@ -188,6 +207,7 @@ def update_task(
         description=description,
         deadline=deadline,
         request_id=active_req_id,
+        user_id=_user_id_var.get(),
         db_path=active_db,
     )
     if not res["found"]:
@@ -209,7 +229,12 @@ def delete_task(task_id: str) -> str:
     except ValueError:
         return "Please provide a valid numeric task ID."
 
-    res = delete_task_db(numeric_id, request_id=active_req_id, db_path=active_db)
+    res = delete_task_db(
+        numeric_id,
+        request_id=active_req_id,
+        user_id=_user_id_var.get(),
+        db_path=active_db,
+    )
     if not res["found"]:
         return f"Task ID {numeric_id} not found."
     _turn_mutated_var.set(True)
@@ -220,7 +245,9 @@ def delete_task(task_id: str) -> str:
 def view_completed_tasks(query: str = "") -> str:
     """View completed tasks history."""
     active_db = _db_path_var.get()
-    completed = get_tasks(completed=True, db_path=active_db)
+    completed = get_tasks(
+        completed=True, user_id=_user_id_var.get(), db_path=active_db
+    )
     if not completed:
         return "No completed tasks yet."
     lines = ["Here are your completed tasks:"]

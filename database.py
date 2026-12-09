@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -103,6 +105,7 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
 
     return {
         "id": int(row["id"]),
+        "user_id": row["user_id"] if "user_id" in keys else None,
         "task": row["title"],
         "title": row["title"],
         "description": row["description"] or "",
@@ -156,8 +159,19 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         try:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
                     title TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
                     deadline TEXT NOT NULL DEFAULT '',
@@ -177,6 +191,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                 """
             )
             # Non-destructive column migrations for existing databases
+            _ensure_column(conn, "tasks", "user_id", "INTEGER")
             _ensure_column(conn, "tasks", "due_date", "TEXT NOT NULL DEFAULT ''")
             _ensure_column(conn, "tasks", "due_time", "TEXT NOT NULL DEFAULT ''")
             _ensure_column(conn, "tasks", "due_at", "TEXT NOT NULL DEFAULT ''")
@@ -210,6 +225,16 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                 CREATE TABLE IF NOT EXISTS user_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    user_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (user_id, key)
                 );
                 """
             )
@@ -291,36 +316,151 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             raise
 
 
-def get_settings(db_path: str = DEFAULT_DB_PATH) -> dict[str, str]:
-    """Return all user settings with defaults."""
+def _hash_password(password: str, salt: bytes | None = None) -> str:
+    """Hash a password using PBKDF2-HMAC-SHA256 with a random 16-byte salt."""
+    salt_bytes = salt if salt is not None else os.urandom(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt_bytes, 120_000
+    )
+    return f"{salt_bytes.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored salt$hash string."""
+    try:
+        salt_hex, hash_hex = stored_hash.split("$", 1)
+        expected = _hash_password(password, salt=bytes.fromhex(salt_hex))
+        return hmac.compare_digest(expected, f"{salt_hex}${hash_hex}")
+    except Exception:
+        return False
+
+
+def register_user(
+    username: str, password: str, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, Any]:
+    """Register a new user account. First user claims any legacy unowned tasks."""
+    clean_user = (username or "").strip().lower()
+    if len(clean_user) < 3:
+        raise ValueError("Username must be at least 3 characters.")
+    if len(password or "") < 4:
+        raise ValueError("Password must be at least 4 characters.")
+
+    init_db(db_path)
+    pw_hash = _hash_password(password)
+    now = _utc_now()
+
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            existing = conn.execute(
+                "SELECT id FROM users WHERE username = ?", (clean_user,)
+            ).fetchone()
+            if existing:
+                conn.execute("ROLLBACK;")
+                raise ValueError("Username already exists. Please choose another or log in.")
+
+            total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            cursor = conn.execute(
+                "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+                (clean_user, pw_hash, now),
+            )
+            user_id = int(cursor.lastrowid)
+
+            # Attach any legacy pre-auth tasks (user_id IS NULL) to the very first registered user
+            if total_users == 0:
+                conn.execute(
+                    "UPDATE tasks SET user_id = ? WHERE user_id IS NULL",
+                    (user_id,),
+                )
+
+            conn.execute("COMMIT;")
+            return {"id": user_id, "username": clean_user}
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def authenticate_user(
+    username: str, password: str, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, Any] | None:
+    """Authenticate a user by username and password. Returns user dict or None."""
+    clean_user = (username or "").strip().lower()
+    if not clean_user or not password:
+        return None
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            (clean_user,),
+        ).fetchone()
+        if not row or not _verify_password(password, row["password_hash"]):
+            return None
+        return {"id": int(row["id"]), "username": row["username"]}
+
+
+def get_user_by_id(
+    user_id: int, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, Any] | None:
+    """Return public user info by ID."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, username, created_at FROM users WHERE id = ?",
+            (int(user_id),),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_settings(
+    user_id: int | None = None, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, str]:
+    """Return user settings with defaults (per-user if user_id is given)."""
+    if isinstance(user_id, str) and db_path == DEFAULT_DB_PATH:
+        db_path = user_id
+        user_id = None
     init_db(db_path)
     result = dict(DEFAULT_SETTINGS)
     with get_connection(db_path) as conn:
         rows = conn.execute("SELECT key, value FROM user_settings").fetchall()
         for r in rows:
             result[r["key"]] = r["value"]
+        if user_id is not None:
+            urows = conn.execute(
+                "SELECT key, value FROM user_preferences WHERE user_id = ?",
+                (int(user_id),),
+            ).fetchall()
+            for r in urows:
+                result[r["key"]] = r["value"]
     return result
 
 
 def update_settings(
-    updates: dict[str, Any], db_path: str = DEFAULT_DB_PATH
+    updates: dict[str, Any],
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, str]:
-    """Persist user settings safely."""
+    """Persist user settings safely (scoped to user_id when provided)."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
             for k, v in updates.items():
                 if k in DEFAULT_SETTINGS:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?, ?)",
-                        (k, str(v)),
-                    )
+                    if user_id is not None:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO user_preferences (user_id, key, value) VALUES (?, ?, ?)",
+                            (int(user_id), k, str(v)),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?, ?)",
+                            (k, str(v)),
+                        )
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
             raise
-    return get_settings(db_path)
+    return get_settings(user_id=user_id, db_path=db_path)
 
 
 def get_processed_request(
@@ -385,6 +525,7 @@ def create_task(
     reminder_at: str = "",
     request_id: str | None = None,
     tz_name: str | None = None,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
     """Create exactly one task inside a transaction, protected by request_id idempotency."""
@@ -393,7 +534,7 @@ def create_task(
         raise ValueError("Task title cannot be empty.")
 
     init_db(db_path)
-    settings = get_settings(db_path)
+    settings = get_settings(user_id=user_id, db_path=db_path)
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
     req_id = str(request_id).strip() if request_id else str(uuid.uuid4())
     now = _utc_now()
@@ -454,12 +595,13 @@ def create_task(
             cursor = conn.execute(
                 """
                 INSERT INTO tasks
-                (title, description, deadline, due_date, due_time, due_at, priority,
+                (user_id, title, description, deadline, due_date, due_time, due_at, priority,
                  reminder_at, snoozed_until, reminder_status, last_reminded_at,
                  completed, request_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', 0, ?, ?, ?)
                 """,
                 (
+                    int(user_id) if user_id is not None else None,
                     clean_title,
                     (description or "").strip(),
                     clean_deadline,
@@ -516,17 +658,48 @@ def create_task(
             raise
 
 
+def save_task_direct(
+    title: str,
+    description: str = "",
+    due_date: str = "",
+    due_time: str = "",
+    priority: str = "medium",
+    reminder_at: str = "",
+    request_id: str | None = None,
+    tz_name: str | None = None,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Save a task directly to SQLite without any LLM/AI dependency."""
+    return create_task(
+        title=title,
+        description=description,
+        due_date=due_date,
+        due_time=due_time,
+        priority=priority,
+        reminder_at=reminder_at,
+        request_id=request_id,
+        tz_name=tz_name,
+        user_id=user_id,
+        db_path=db_path,
+    )
+
+
 def get_tasks(
     completed: bool | None = None,
     deadline_filter: str | None = None,
     search: str | None = None,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict[str, Any]]:
-    """Fetch tasks with optional completion, deadline/date, and keyword filters."""
+    """Fetch tasks with optional user, completion, deadline/date, and keyword filters."""
     init_db(db_path)
     clauses: list[str] = []
     params: list[Any] = []
 
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(int(user_id))
     if completed is not None:
         clauses.append("completed = ?")
         params.append(1 if completed else 0)
@@ -552,11 +725,12 @@ def get_tasks(
 def search_tasks(
     query: str = "",
     completed: bool | None = False,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict[str, Any]]:
     """Search tasks by title, description, or date and return all matching tasks."""
     clean = (query or "").strip().lower()
-    candidates = get_tasks(completed=completed, db_path=db_path)
+    candidates = get_tasks(completed=completed, user_id=user_id, db_path=db_path)
     if not clean:
         return candidates
 
@@ -599,20 +773,35 @@ def search_tasks(
 
 
 def get_task_by_id(
-    task_id: int, db_path: str = DEFAULT_DB_PATH
+    task_id: int,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any] | None:
-    """Return a single task by ID, or None if not found."""
+    """Return a single task by ID (scoped to user_id if provided), or None."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+        if user_id is not None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                (int(task_id), int(user_id)),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
+            ).fetchone()
         return _row_to_task(row) if row else None
 
 
 def find_task_by_query(
-    query: str, completed: bool | None = False, db_path: str = DEFAULT_DB_PATH
+    query: str,
+    completed: bool | None = False,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any] | None:
     """Return the first matching task by title/description/date, or None."""
-    matches = search_tasks(query=query, completed=completed, db_path=db_path)
+    matches = search_tasks(
+        query=query, completed=completed, user_id=user_id, db_path=db_path
+    )
     return matches[0] if matches else None
 
 
@@ -629,14 +818,16 @@ def _parse_iso_dt(value: str, tz_name: str = DEFAULT_TIMEZONE) -> datetime | Non
 
 
 def get_overdue_tasks(
-    tz_name: str | None = None, db_path: str = DEFAULT_DB_PATH
+    tz_name: str | None = None,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict[str, Any]]:
     """Return active tasks whose due_at is strictly in the past."""
-    settings = get_settings(db_path)
+    settings = get_settings(user_id=user_id, db_path=db_path)
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
     now = now_in_tz(active_tz)
     overdue: list[dict[str, Any]] = []
-    for t in get_tasks(completed=False, db_path=db_path):
+    for t in get_tasks(completed=False, user_id=user_id, db_path=db_path):
         due_dt = _parse_iso_dt(t.get("due_at", ""), active_tz)
         if due_dt and due_dt < now:
             overdue.append(t)
@@ -644,14 +835,16 @@ def get_overdue_tasks(
 
 
 def get_upcoming_tasks(
-    tz_name: str | None = None, db_path: str = DEFAULT_DB_PATH
+    tz_name: str | None = None,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict[str, Any]]:
     """Return active tasks whose due_at is in the future (or today/upcoming)."""
-    settings = get_settings(db_path)
+    settings = get_settings(user_id=user_id, db_path=db_path)
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
     now = now_in_tz(active_tz)
     upcoming: list[dict[str, Any]] = []
-    for t in get_tasks(completed=False, db_path=db_path):
+    for t in get_tasks(completed=False, user_id=user_id, db_path=db_path):
         due_dt = _parse_iso_dt(t.get("due_at", ""), active_tz)
         if due_dt and due_dt >= now:
             upcoming.append(t)
@@ -659,10 +852,12 @@ def get_upcoming_tasks(
 
 
 def get_due_reminders(
-    tz_name: str | None = None, db_path: str = DEFAULT_DB_PATH
+    tz_name: str | None = None,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict[str, Any]]:
     """Return active tasks that are due for a reminder right now."""
-    settings = get_settings(db_path)
+    settings = get_settings(user_id=user_id, db_path=db_path)
     if settings.get("reminders_enabled", "true").lower() != "true":
         return []
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
@@ -670,7 +865,7 @@ def get_due_reminders(
     now = now_in_tz(active_tz)
 
     due_list: list[dict[str, Any]] = []
-    for t in get_tasks(completed=False, db_path=db_path):
+    for t in get_tasks(completed=False, user_id=user_id, db_path=db_path):
         if t.get("reminder_status") == "stopped":
             continue
         snooze_dt = _parse_iso_dt(t.get("snoozed_until", ""), active_tz)
@@ -699,7 +894,7 @@ def mark_reminder_notified(
 ) -> bool:
     """Record a reminder notification idempotently using dedupe_key."""
     init_db(db_path)
-    settings = get_settings(db_path)
+    settings = get_settings(db_path=db_path)
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
     now_iso = now_in_tz(active_tz).isoformat()
 
@@ -749,21 +944,34 @@ def mark_reminder_notified(
 
 
 def get_pending_browser_notifications(
-    db_path: str = DEFAULT_DB_PATH,
+    user_id: int | None = None, db_path: str = DEFAULT_DB_PATH
 ) -> list[dict[str, Any]]:
     """Return reminder_logs that have not yet been delivered to the browser UI."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT rl.id AS log_id, rl.task_id, rl.dedupe_key, rl.delivered_at,
-                   t.title, t.due_date, t.due_time, t.deadline, t.priority
-            FROM reminder_logs rl
-            JOIN tasks t ON t.id = rl.task_id
-            WHERE rl.status = 'pending_delivery' AND t.completed = 0
-            ORDER BY rl.id ASC
-            """
-        ).fetchall()
+        if user_id is not None:
+            rows = conn.execute(
+                """
+                SELECT rl.id AS log_id, rl.task_id, rl.dedupe_key, rl.delivered_at,
+                       t.title, t.due_date, t.due_time, t.deadline, t.priority
+                FROM reminder_logs rl
+                JOIN tasks t ON t.id = rl.task_id
+                WHERE rl.status = 'pending_delivery' AND t.completed = 0 AND t.user_id = ?
+                ORDER BY rl.id ASC
+                """,
+                (int(user_id),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT rl.id AS log_id, rl.task_id, rl.dedupe_key, rl.delivered_at,
+                       t.title, t.due_date, t.due_time, t.deadline, t.priority
+                FROM reminder_logs rl
+                JOIN tasks t ON t.id = rl.task_id
+                WHERE rl.status = 'pending_delivery' AND t.completed = 0
+                ORDER BY rl.id ASC
+                """
+            ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -793,11 +1001,12 @@ def snooze_task_reminder(
     minutes: int = 15,
     tz_name: str | None = None,
     request_id: str | None = None,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
     """Snooze a task's reminder by N minutes."""
     init_db(db_path)
-    settings = get_settings(db_path)
+    settings = get_settings(user_id=user_id, db_path=db_path)
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
     now = now_in_tz(active_tz)
     snooze_until = (now + timedelta(minutes=int(minutes))).isoformat()
@@ -805,9 +1014,15 @@ def snooze_task_reminder(
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                    (int(task_id), int(user_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
+                ).fetchone()
             if not row:
                 conn.execute("ROLLBACK;")
                 return {"found": False, "updated": False, "task": None}
@@ -856,6 +1071,7 @@ def snooze_task_reminder(
 def complete_task_db(
     task_id: int,
     request_id: str | None = None,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
     """Mark a task as completed and stop all future reminders inside a safe transaction."""
@@ -864,9 +1080,15 @@ def complete_task_db(
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                    (int(task_id), int(user_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
+                ).fetchone()
             if not row:
                 conn.execute("ROLLBACK;")
                 return {"found": False, "updated": False, "task": None}
@@ -919,20 +1141,27 @@ def update_task_db(
     completed: bool | None = None,
     tz_name: str | None = None,
     request_id: str | None = None,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
     """Update fields of an existing task inside a safe transaction."""
     init_db(db_path)
-    settings = get_settings(db_path)
+    settings = get_settings(user_id=user_id, db_path=db_path)
     active_tz = tz_name or settings.get("timezone", DEFAULT_TIMEZONE)
     now = _utc_now()
 
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                    (int(task_id), int(user_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
+                ).fetchone()
             if not row:
                 conn.execute("ROLLBACK;")
                 return {"found": False, "updated": False, "task": None}
@@ -1016,6 +1245,7 @@ def update_task_db(
 def delete_task_db(
     task_id: int,
     request_id: str | None = None,
+    user_id: int | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
     """Delete a task by ID and clear pending reminder logs inside a safe transaction."""
@@ -1024,9 +1254,15 @@ def delete_task_db(
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                    (int(task_id), int(user_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (int(task_id),)
+                ).fetchone()
             if not row:
                 conn.execute("ROLLBACK;")
                 return {"found": False, "deleted": False, "task": None}
@@ -1051,21 +1287,33 @@ def delete_task_db(
 
 
 def delete_all_tasks_db(
-    completed: bool, db_path: str = DEFAULT_DB_PATH
+    completed: bool,
+    user_id: int | None = None,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> int:
-    """Delete all active (completed=False) or completed (completed=True) tasks."""
+    """Delete all active (completed=False) or completed (completed=True) tasks for a user."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
             flag = 1 if completed else 0
-            conn.execute(
-                "DELETE FROM reminder_logs WHERE task_id IN (SELECT id FROM tasks WHERE completed = ?)",
-                (flag,),
-            )
-            cursor = conn.execute(
-                "DELETE FROM tasks WHERE completed = ?", (flag,)
-            )
+            if user_id is not None:
+                conn.execute(
+                    "DELETE FROM reminder_logs WHERE task_id IN (SELECT id FROM tasks WHERE completed = ? AND user_id = ?)",
+                    (flag, int(user_id)),
+                )
+                cursor = conn.execute(
+                    "DELETE FROM tasks WHERE completed = ? AND user_id = ?",
+                    (flag, int(user_id)),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM reminder_logs WHERE task_id IN (SELECT id FROM tasks WHERE completed = ?)",
+                    (flag,),
+                )
+                cursor = conn.execute(
+                    "DELETE FROM tasks WHERE completed = ?", (flag,)
+                )
             deleted_count = cursor.rowcount
             conn.execute("COMMIT;")
             return int(deleted_count)
@@ -1074,16 +1322,28 @@ def delete_all_tasks_db(
             raise
 
 
-def get_task_counts(db_path: str = DEFAULT_DB_PATH) -> dict[str, int]:
+def get_task_counts(
+    user_id: int | None = None, db_path: str = DEFAULT_DB_PATH
+) -> dict[str, int]:
     """Return accurate pending, completed, and total task counts."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        pending = conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE completed = 0"
-        ).fetchone()[0]
-        completed = conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE completed = 1"
-        ).fetchone()[0]
+        if user_id is not None:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE completed = 0 AND user_id = ?",
+                (int(user_id),),
+            ).fetchone()[0]
+            completed = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE completed = 1 AND user_id = ?",
+                (int(user_id),),
+            ).fetchone()[0]
+        else:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE completed = 0"
+            ).fetchone()[0]
+            completed = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE completed = 1"
+            ).fetchone()[0]
         return {
             "pending": int(pending),
             "completed": int(completed),

@@ -3,7 +3,17 @@ venv/
 .venv/
 VENV/
 VENV
- 
+
 # Environment file
 .env
 .env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Local SQLite database
+data/*.db
+data/*.db-wal
+data/*.db-shm

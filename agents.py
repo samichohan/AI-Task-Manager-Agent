@@ -245,6 +245,110 @@ def _compute_reminder_at(
         return ""
 
 
+def _format_ai_error(exc: Exception) -> str:
+    """Return a clear, user-friendly explanation for Groq/LLM failures."""
+    msg = str(exc)
+    low = msg.lower()
+    if "429" in low or "rate limit" in low or "rate_limit" in low:
+        return "Groq rate limit reached. Please wait a moment or use Quick Add Task (No AI Required)."
+    if "token" in low and ("limit" in low or "exceed" in low or "too large" in low):
+        return "Groq token limit exceeded. Try a shorter message or use Quick Add Task."
+    if "quota" in low or "insufficient" in low:
+        return "Groq API quota reached. You can still manage tasks with Quick Add Task."
+    if "api_key" in low or "groq_api_key" in low or "401" in low or "unauthorized" in low:
+        return "Groq API key is missing or invalid. Check .env or enter it in the sidebar."
+    return f"AI model temporarily unavailable ({type(exc).__name__})."
+
+
+def _deterministic_fallback_parse(
+    user_input: str, tz_name: str
+) -> dict[str, Any] | None:
+    """Parse clear task commands deterministically when the LLM is unavailable."""
+    text = (user_input or "").strip()
+    low = text.lower()
+    now_local = now_in_tz(tz_name)
+    today_str = now_local.strftime("%Y-%m-%d")
+    tomorrow_str = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    due_date = ""
+    if "tomorrow" in low:
+        due_date = tomorrow_str
+    elif "today" in low:
+        due_date = today_str
+
+    if re.match(r"^(how many|count)\b", low) and "task" in low:
+        return {"intent": "READ_COUNT"}
+
+    if "overdue" in low and any(w in low for w in ("show", "read", "list", "what")):
+        return {"intent": "READ_OVERDUE"}
+
+    if re.match(r"^(show|list|view|get|what)\b", low) and "task" in low:
+        if "completed" in low or "done" in low:
+            return {"intent": "READ_COMPLETED"}
+        return {
+            "intent": "READ_ACTIVE",
+            "deadline_filter": "tomorrow" if "tomorrow" in low else ("today" if "today" in low else ""),
+        }
+
+    m_create = re.match(
+        r"^(?:please\s+)?(?:add|create|make|remind me to)\s+(?:a\s+|one\s+)?(?:task\s+(?:to|for)\s+)?(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_create:
+        raw_title = m_create.group(1).strip().rstrip(".")
+        clean_title = re.sub(r"\b(?:today|tomorrow)\b", "", raw_title, flags=re.IGNORECASE).strip(" ,.-")
+        if not clean_title:
+            clean_title = raw_title
+        return {
+            "intent": "CREATE",
+            "task_title": clean_title,
+            "task_description": "",
+            "due_date": due_date,
+            "due_time": "",
+            "priority": "medium",
+            "reminder_time": "",
+        }
+
+    m_complete = re.match(
+        r"^(?:complete|mark|finish)\s+(?:my\s+|the\s+)?(.+?)(?:\s+as\s+(?:completed|done))?$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_complete:
+        target = m_complete.group(1).strip()
+        m_id = re.search(r"\btask\s+#?(\d+)\b", target, re.IGNORECASE)
+        return {
+            "intent": "COMPLETE",
+            "task_id": int(m_id.group(1)) if m_id else None,
+            "target_query": "" if m_id else target,
+        }
+
+    m_delete = re.match(
+        r"^(?:delete|remove)\s+(?:my\s+|the\s+)?(.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_delete:
+        target = m_delete.group(1).strip()
+        m_id = re.search(r"\btask\s+#?(\d+)\b", target, re.IGNORECASE)
+        return {
+            "intent": "DELETE",
+            "task_id": int(m_id.group(1)) if m_id else None,
+            "target_query": "" if m_id else target,
+        }
+
+    if re.match(r"^(?:snooze|remind me again)\b", low):
+        mins = 30 if "30" in low else (60 if "60" in low or "hour" in low else 15)
+        return {
+            "intent": "SNOOZE",
+            "target_query": "IT",
+            "snooze_minutes": mins,
+        }
+
+    return None
+
+
 class TaskAgentExecutor:
     """Idempotent voice-ready task agent with 1-call routing, NL resolution, and confirmations."""
 
@@ -279,6 +383,7 @@ class TaskAgentExecutor:
                 model=MODEL_NAME,
                 temperature=0.0,
                 api_key=api_key,
+                max_retries=1,
             )
         return self._llm
 
@@ -311,12 +416,13 @@ class TaskAgentExecutor:
         user_input: str,
         completed: bool | None,
         active_reminder_task_id: int | None,
+        user_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
         """Resolve matching tasks without requiring task IDs."""
         raw_id = decision.get("task_id")
         if raw_id is not None:
             try:
-                t = get_task_by_id(int(raw_id), db_path=self.db_path)
+                t = get_task_by_id(int(raw_id), user_id=user_id, db_path=self.db_path)
                 return ([t] if t else []), f"task {raw_id}"
             except (TypeError, ValueError):
                 pass
@@ -324,7 +430,7 @@ class TaskAgentExecutor:
         m = re.search(r"\btask\s+#?(\d+)\b", user_input, re.IGNORECASE)
         if m:
             tid = int(m.group(1))
-            t = get_task_by_id(tid, db_path=self.db_path)
+            t = get_task_by_id(tid, user_id=user_id, db_path=self.db_path)
             return ([t] if t else []), f"task {tid}"
 
         target_query = str(decision.get("target_query") or "").strip()
@@ -332,13 +438,18 @@ class TaskAgentExecutor:
             target_query.upper() == "IT"
             or re.search(r"\b(it|this task|this reminder|this)\b", user_input.lower())
         ) and active_reminder_task_id is not None:
-            t = get_task_by_id(int(active_reminder_task_id), db_path=self.db_path)
+            t = get_task_by_id(
+                int(active_reminder_task_id), user_id=user_id, db_path=self.db_path
+            )
             if t:
                 return [t], t["title"]
 
         if target_query and target_query.upper() != "IT":
             matches = search_tasks(
-                query=target_query, completed=completed, db_path=self.db_path
+                query=target_query,
+                completed=completed,
+                user_id=user_id,
+                db_path=self.db_path,
             )
             return matches, target_query
 
@@ -360,6 +471,7 @@ class TaskAgentExecutor:
         user_input: str,
         pending_action: dict[str, Any],
         request_id: str,
+        user_id: int | None = None,
     ) -> dict[str, Any] | None:
         cleaned = re.sub(r"[^\w\s]", "", user_input.strip().lower())
         if cleaned in _CANCEL_WORDS or "cancel" in cleaned or "don't" in cleaned:
@@ -376,7 +488,9 @@ class TaskAgentExecutor:
         if cleaned in _CONFIRM_WORDS or any(w in cleaned for w in ("confirm", "yes delete", "yes")):
             if pending_action.get("type") == "DELETE":
                 tid = int(pending_action["task_id"])
-                res = delete_task_db(tid, request_id=request_id, db_path=self.db_path)
+                res = delete_task_db(
+                    tid, request_id=request_id, user_id=user_id, db_path=self.db_path
+                )
                 if not res["found"]:
                     msg = f"Task '{pending_action.get('title', tid)}' was not found."
                 else:
@@ -398,6 +512,7 @@ class TaskAgentExecutor:
         pending_disambig: dict[str, Any],
         request_id: str,
         tz_name: str,
+        user_id: int | None = None,
     ) -> dict[str, Any] | None:
         cleaned = user_input.strip().lower()
         if cleaned in _CANCEL_WORDS:
@@ -456,7 +571,19 @@ class TaskAgentExecutor:
             }
 
         if action == "COMPLETE":
-            res = complete_task_db(tid, request_id=request_id, db_path=self.db_path)
+            res = complete_task_db(
+                tid, request_id=request_id, user_id=user_id, db_path=self.db_path
+            )
+            if not res["found"]:
+                return {
+                    "output": "That task was not found.",
+                    "request_id": request_id,
+                    "duplicate": False,
+                    "intent": "COMPLETE",
+                    "task_id": None,
+                    "pending_action": None,
+                    "pending_disambiguation": None,
+                }
             msg = f"✅ Your task '{res['task']['title']}' has been marked as completed."
             return {
                 "output": msg,
@@ -470,7 +597,14 @@ class TaskAgentExecutor:
 
         if action == "SNOOZE":
             mins = int(pending_disambig.get("snooze_minutes", 15))
-            snooze_task_reminder(tid, minutes=mins, tz_name=tz_name, request_id=request_id, db_path=self.db_path)
+            snooze_task_reminder(
+                tid,
+                minutes=mins,
+                tz_name=tz_name,
+                request_id=request_id,
+                user_id=user_id,
+                db_path=self.db_path,
+            )
             return {
                 "output": f"⏰ Snoozed '{chosen['title']}' for {mins} minutes.",
                 "request_id": request_id,
@@ -492,6 +626,7 @@ class TaskAgentExecutor:
                 priority=upd.get("priority"),
                 tz_name=tz_name,
                 request_id=request_id,
+                user_id=user_id,
                 db_path=self.db_path,
             )
             return {
@@ -513,6 +648,7 @@ class TaskAgentExecutor:
         request_id: str,
         tz_name: str,
         active_reminder_task_id: int | None,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
         intent = decision["intent"]
 
@@ -541,6 +677,7 @@ class TaskAgentExecutor:
                 reminder_at=reminder_at,
                 request_id=request_id,
                 tz_name=tz_name,
+                user_id=user_id,
                 db_path=self.db_path,
             )
             task = res["task"]
@@ -562,7 +699,7 @@ class TaskAgentExecutor:
             }
 
         if intent == "READ_COUNT":
-            counts = get_task_counts(db_path=self.db_path)
+            counts = get_task_counts(user_id=user_id, db_path=self.db_path)
             pending = counts["pending"]
             word = "task is" if pending == 1 else "tasks are"
             return {
@@ -572,7 +709,9 @@ class TaskAgentExecutor:
             }
 
         if intent == "READ_OVERDUE":
-            overdue = get_overdue_tasks(tz_name=tz_name, db_path=self.db_path)
+            overdue = get_overdue_tasks(
+                tz_name=tz_name, user_id=user_id, db_path=self.db_path
+            )
             if not overdue:
                 return {
                     "output": "You have no overdue tasks.",
@@ -601,6 +740,7 @@ class TaskAgentExecutor:
             tasks = get_tasks(
                 completed=False,
                 deadline_filter=resolved_filter,
+                user_id=user_id,
                 db_path=self.db_path,
             )
             if not tasks:
@@ -625,7 +765,7 @@ class TaskAgentExecutor:
             }
 
         if intent == "READ_COMPLETED":
-            tasks = get_tasks(completed=True, db_path=self.db_path)
+            tasks = get_tasks(completed=True, user_id=user_id, db_path=self.db_path)
             if not tasks:
                 return {
                     "output": "You have no completed tasks yet.",
@@ -642,7 +782,7 @@ class TaskAgentExecutor:
             }
 
         if intent == "READ_ALL":
-            tasks = get_tasks(completed=None, db_path=self.db_path)
+            tasks = get_tasks(completed=None, user_id=user_id, db_path=self.db_path)
             if not tasks:
                 return {
                     "output": "Your task list is empty.",
@@ -660,7 +800,11 @@ class TaskAgentExecutor:
 
         if intent == "COMPLETE":
             matches, label = self._resolve_tasks_for_action(
-                decision, user_input, completed=False, active_reminder_task_id=active_reminder_task_id
+                decision,
+                user_input,
+                completed=False,
+                active_reminder_task_id=active_reminder_task_id,
+                user_id=user_id,
             )
             if not matches:
                 return {
@@ -687,7 +831,9 @@ class TaskAgentExecutor:
                     },
                 }
             tid = int(matches[0]["id"])
-            res = complete_task_db(tid, request_id=request_id, db_path=self.db_path)
+            res = complete_task_db(
+                tid, request_id=request_id, user_id=user_id, db_path=self.db_path
+            )
             return {
                 "output": f"✅ Your '{res['task']['title']}' task has been marked as completed.",
                 "intent": "COMPLETE",
@@ -696,7 +842,11 @@ class TaskAgentExecutor:
 
         if intent == "UPDATE":
             matches, label = self._resolve_tasks_for_action(
-                decision, user_input, completed=False, active_reminder_task_id=active_reminder_task_id
+                decision,
+                user_input,
+                completed=False,
+                active_reminder_task_id=active_reminder_task_id,
+                user_id=user_id,
             )
             if not matches:
                 return {
@@ -746,6 +896,7 @@ class TaskAgentExecutor:
                 priority=new_prio,
                 tz_name=tz_name,
                 request_id=request_id,
+                user_id=user_id,
                 db_path=self.db_path,
             )
             return {
@@ -756,7 +907,11 @@ class TaskAgentExecutor:
 
         if intent == "DELETE":
             matches, label = self._resolve_tasks_for_action(
-                decision, user_input, completed=None, active_reminder_task_id=active_reminder_task_id
+                decision,
+                user_input,
+                completed=None,
+                active_reminder_task_id=active_reminder_task_id,
+                user_id=user_id,
             )
             if not matches:
                 return {
@@ -805,7 +960,11 @@ class TaskAgentExecutor:
                 mins = 30 if 20 <= mins <= 45 else (60 if mins > 45 else 15)
 
             matches, label = self._resolve_tasks_for_action(
-                decision, user_input, completed=False, active_reminder_task_id=active_reminder_task_id
+                decision,
+                user_input,
+                completed=False,
+                active_reminder_task_id=active_reminder_task_id,
+                user_id=user_id,
             )
             if not matches:
                 return {
@@ -834,7 +993,12 @@ class TaskAgentExecutor:
                 }
             tid = int(matches[0]["id"])
             res = snooze_task_reminder(
-                tid, minutes=mins, tz_name=tz_name, request_id=request_id, db_path=self.db_path
+                tid,
+                minutes=mins,
+                tz_name=tz_name,
+                request_id=request_id,
+                user_id=user_id,
+                db_path=self.db_path,
             )
             return {
                 "output": f"⏰ Snoozed '{res['task']['title']}' for {mins} minutes.",
@@ -863,6 +1027,7 @@ class TaskAgentExecutor:
         pending_action = inputs.get("pending_action")
         pending_disambiguation = inputs.get("pending_disambiguation")
         active_reminder_task_id = inputs.get("active_reminder_task_id")
+        user_id = inputs.get("user_id")
 
         if _is_noise_or_empty(user_input):
             return {
@@ -900,14 +1065,16 @@ class TaskAgentExecutor:
                 }
             self._in_flight.add(request_id)
 
-        tokens = set_request_context(request_id, db_path=self.db_path)
+        tokens = set_request_context(
+            request_id, db_path=self.db_path, user_id=user_id
+        )
         try:
-            settings = get_settings(db_path=self.db_path)
+            settings = get_settings(user_id=user_id, db_path=self.db_path)
             tz_name = settings.get("timezone", DEFAULT_TIMEZONE)
 
             if pending_action:
                 handled = self._handle_pending_confirmation(
-                    user_input, pending_action, request_id
+                    user_input, pending_action, request_id, user_id=user_id
                 )
                 if handled is not None:
                     record_processed_request(
@@ -921,7 +1088,11 @@ class TaskAgentExecutor:
 
             if pending_disambiguation:
                 handled = self._handle_pending_disambiguation(
-                    user_input, pending_disambiguation, request_id, tz_name
+                    user_input,
+                    pending_disambiguation,
+                    request_id,
+                    tz_name,
+                    user_id=user_id,
                 )
                 if handled is not None:
                     record_processed_request(
@@ -933,12 +1104,59 @@ class TaskAgentExecutor:
                     )
                     return handled
 
-            decision = self._classify_intent(user_input, chat_history, tz_name)
+            used_fallback = False
+            ai_error = None
+            try:
+                decision = self._classify_intent(user_input, chat_history, tz_name)
+            except Exception as exc:
+                ai_error = _format_ai_error(exc)
+                fallback = _deterministic_fallback_parse(user_input, tz_name)
+                if fallback is None:
+                    return {
+                        "output": f"⚠️ {ai_error}",
+                        "request_id": request_id,
+                        "duplicate": False,
+                        "intent": "AI_UNAVAILABLE",
+                        "task_id": None,
+                        "tool_executed": "none",
+                        "used_fallback": False,
+                        "ai_error": ai_error,
+                        "pending_action": pending_action,
+                        "pending_disambiguation": pending_disambiguation,
+                    }
+                decision = fallback
+                used_fallback = True
+
             result = self._execute_decision(
-                decision, user_input, request_id, tz_name, active_reminder_task_id
+                decision,
+                user_input,
+                request_id,
+                tz_name,
+                active_reminder_task_id,
+                user_id=user_id,
             )
+            tool_map = {
+                "CREATE": "create_task",
+                "READ_ACTIVE": "get_tasks",
+                "READ_COMPLETED": "get_tasks",
+                "READ_OVERDUE": "get_overdue_tasks",
+                "READ_COUNT": "get_task_counts",
+                "READ_ALL": "get_tasks",
+                "COMPLETE": "complete_task_db",
+                "UPDATE": "update_task_db",
+                "DELETE": "delete_task_db",
+                "CONFIRM_DELETE": "pending_confirmation",
+                "SNOOZE": "snooze_task_reminder",
+            }
+            if used_fallback:
+                result["output"] = (
+                    f"{result['output']}\n*(Saved/handled via offline fallback: {ai_error})*"
+                )
             result["request_id"] = request_id
             result["duplicate"] = False
+            result["tool_executed"] = tool_map.get(result["intent"], "none")
+            result["used_fallback"] = used_fallback
+            result["ai_error"] = ai_error
             result.setdefault("pending_action", None)
             result.setdefault("pending_disambiguation", None)
 

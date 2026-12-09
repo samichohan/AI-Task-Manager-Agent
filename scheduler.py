@@ -36,7 +36,7 @@ def build_dedupe_key(
 def run_reminder_cycle(db_path: str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
     """Check due tasks and record pending browser notifications idempotently."""
     init_db(db_path)
-    settings = get_settings(db_path)
+    settings = get_settings(db_path=db_path)
     if settings.get("reminders_enabled", "true").lower() != "true":
         return []
 

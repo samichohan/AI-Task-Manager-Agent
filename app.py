@@ -9,6 +9,7 @@ import streamlit as st
 from agents import _resolve_groq_api_key, agent_executor
 from database import (
     DEFAULT_TIMEZONE,
+    authenticate_user,
     complete_task_db,
     delete_all_tasks_db,
     get_due_reminders,
@@ -20,6 +21,8 @@ from database import (
     get_upcoming_tasks,
     init_db,
     mark_browser_notifications_delivered,
+    register_user,
+    save_task_direct,
     snooze_task_reminder,
     update_settings,
 )
@@ -40,31 +43,10 @@ init_db()
 start_background_scheduler(poll_interval_seconds=30)
 run_reminder_cycle()
 
-settings = get_settings()
-tz_name = settings.get("timezone", DEFAULT_TIMEZONE)
-tts_enabled = settings.get("tts_enabled", "true").lower() == "true"
-tts_rate = float(settings.get("tts_rate", "1.0") or "1.0")
-tts_voice = settings.get("tts_voice", "default")
-reminders_enabled = settings.get("reminders_enabled", "true").lower() == "true"
-browser_notif_enabled = (
-    settings.get("browser_notifications_enabled", "true").lower() == "true"
-)
-reminder_interval = int(settings.get("reminder_interval_minutes", "15") or "15")
-
-tasks = get_tasks(completed=False)
-completed = get_tasks(completed=True)
-overdue_tasks = get_overdue_tasks(tz_name=tz_name)
-upcoming_tasks = get_upcoming_tasks(tz_name=tz_name)
-due_reminders = get_due_reminders(tz_name=tz_name) if reminders_enabled else []
-pending_browser_notifs = (
-    get_pending_browser_notifications() if browser_notif_enabled else []
-)
-counts = get_task_counts()
-pending = counts["pending"]
-completed_count = counts["completed"]
-total = counts["total"]
-
 # ---------------- SESSION STATE ---------------- #
+
+if "auth_user" not in st.session_state:
+    st.session_state.auth_user = None
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -90,7 +72,14 @@ if "last_tts_text" not in st.session_state:
 if "last_tts_id" not in st.session_state:
     st.session_state.last_tts_id = ""
 
-active_reminder_task_id = due_reminders[0]["id"] if due_reminders else None
+if "test_messages" not in st.session_state:
+    st.session_state.test_messages = []
+
+if "last_test_execution" not in st.session_state:
+    st.session_state.last_test_execution = None
+
+if "manual_form_nonce" not in st.session_state:
+    st.session_state.manual_form_nonce = str(uuid.uuid4())
 
 # ---------------- PROFESSIONAL CSS ---------------- #
 
@@ -126,6 +115,26 @@ html, body, .stApp {
 
 [data-testid="stChatInput"] textarea::placeholder {
     color: #9CA3AF !important;
+}
+
+div[data-testid="stTextInput"] input {
+    background-color: #1F2937 !important;
+    color: #FFFFFF !important;
+    border: 1px solid #374151 !important;
+    border-radius: 10px !important;
+    padding: 10px 12px !important;
+}
+
+div[data-testid="stTextInput"] input::placeholder {
+    color: #9CA3AF !important;
+}
+
+div[data-testid="stFormSubmitButton"] button {
+    background-color: #2563EB !important;
+    color: #FFFFFF !important;
+    border: none !important;
+    border-radius: 10px !important;
+    font-weight: 600 !important;
 }
 
 section[data-testid="stSidebar"] {
@@ -258,9 +267,98 @@ Voice-Controlled AI Personal Assistant • LangChain • Groq • SQLite
 st.write("")
 st.divider()
 
+# ---------------- AUTHENTICATION GATE ---------------- #
+
+if st.session_state.auth_user is None:
+    _, auth_col, _ = st.columns([1, 1.4, 1])
+    with auth_col:
+        st.markdown("### 🔐 Sign In or Create an Account")
+        st.caption("Your tasks, voice history, and reminders are private to your account.")
+        login_tab, signup_tab = st.tabs(["Login", "Sign Up"])
+
+        with login_tab:
+            with st.form("login_form"):
+                login_user = st.text_input("Username", placeholder="Enter username")
+                login_pass = st.text_input("Password", type="password", placeholder="Enter password")
+                login_btn = st.form_submit_button("🔓 Login", use_container_width=True)
+            if login_btn:
+                user = authenticate_user(login_user, login_pass)
+                if user:
+                    st.session_state.auth_user = user
+                    st.rerun()
+                else:
+                    st.error("Invalid username or password.")
+
+        with signup_tab:
+            with st.form("signup_form"):
+                reg_user = st.text_input("Choose Username", placeholder="At least 3 characters")
+                reg_pass = st.text_input("Choose Password", type="password", placeholder="At least 4 characters")
+                reg_pass2 = st.text_input("Confirm Password", type="password", placeholder="Re-enter password")
+                reg_btn = st.form_submit_button("✨ Create Account", use_container_width=True)
+            if reg_btn:
+                if reg_pass != reg_pass2:
+                    st.error("Passwords do not match.")
+                else:
+                    try:
+                        user = register_user(reg_user, reg_pass)
+                        st.session_state.auth_user = user
+                        st.success("Account created! Logging you in...")
+                        st.rerun()
+                    except ValueError as err:
+                        st.error(str(err))
+    st.stop()
+
+current_user_id = int(st.session_state.auth_user["id"])
+current_username = str(st.session_state.auth_user["username"])
+
+settings = get_settings(user_id=current_user_id)
+tz_name = settings.get("timezone", DEFAULT_TIMEZONE)
+tts_enabled = settings.get("tts_enabled", "true").lower() == "true"
+tts_rate = float(settings.get("tts_rate", "1.0") or "1.0")
+tts_voice = settings.get("tts_voice", "default")
+reminders_enabled = settings.get("reminders_enabled", "true").lower() == "true"
+browser_notif_enabled = (
+    settings.get("browser_notifications_enabled", "true").lower() == "true"
+)
+reminder_interval = int(settings.get("reminder_interval_minutes", "15") or "15")
+
+tasks = get_tasks(completed=False, user_id=current_user_id)
+completed = get_tasks(completed=True, user_id=current_user_id)
+overdue_tasks = get_overdue_tasks(tz_name=tz_name, user_id=current_user_id)
+upcoming_tasks = get_upcoming_tasks(tz_name=tz_name, user_id=current_user_id)
+due_reminders = (
+    get_due_reminders(tz_name=tz_name, user_id=current_user_id)
+    if reminders_enabled
+    else []
+)
+pending_browser_notifs = (
+    get_pending_browser_notifications(user_id=current_user_id)
+    if browser_notif_enabled
+    else []
+)
+counts = get_task_counts(user_id=current_user_id)
+pending = counts["pending"]
+completed_count = counts["completed"]
+total = counts["total"]
+active_reminder_task_id = due_reminders[0]["id"] if due_reminders else None
+
 # ---------------- SIDEBAR ---------------- #
 
 with st.sidebar:
+    st.markdown(f"## 👤 {html.escape(current_username)}")
+    if st.button("🚪 Logout", use_container_width=True):
+        st.session_state.auth_user = None
+        st.session_state.messages = []
+        st.session_state.test_messages = []
+        st.session_state.last_test_execution = None
+        st.session_state.processed_requests = set()
+        st.session_state.is_processing = False
+        st.session_state.pending_action = None
+        st.session_state.pending_disambiguation = None
+        st.session_state.last_tts_text = ""
+        st.session_state.last_tts_id = ""
+        st.rerun()
+    st.markdown("---")
     st.markdown("## ⚙️ Dashboard")
     if _resolve_groq_api_key():
         st.success("🟢 AI Agent Online")
@@ -311,7 +409,8 @@ with st.sidebar:
                 {
                     "tts_enabled": "true" if new_tts_enabled else "false",
                     "tts_rate": str(round(new_tts_rate, 2)),
-                }
+                },
+                user_id=current_user_id,
             )
             st.rerun()
 
@@ -355,7 +454,8 @@ with st.sidebar:
                     ),
                     "reminder_interval_minutes": str(new_interval),
                     "timezone": new_tz,
-                }
+                },
+                user_id=current_user_id,
             )
             st.rerun()
 
@@ -372,11 +472,11 @@ with st.sidebar:
         st.rerun()
 
     if st.button("❌ Delete Completed"):
-        delete_all_tasks_db(completed=True)
+        delete_all_tasks_db(completed=True, user_id=current_user_id)
         st.rerun()
 
     if st.button("🗑️ Delete Active Tasks"):
-        delete_all_tasks_db(completed=False)
+        delete_all_tasks_db(completed=False, user_id=current_user_id)
         st.rerun()
 
 # ---------------- MAIN LAYOUT ---------------- #
@@ -387,23 +487,6 @@ left, right = st.columns([3, 2])
 
 with left:
     st.subheader("💬 AI Assistant")
-
-    voice_event = render_voice_assistant(
-        tts_text=st.session_state.last_tts_text,
-        tts_id=st.session_state.last_tts_id,
-        tts_enabled=tts_enabled,
-        tts_rate=tts_rate,
-        tts_voice=tts_voice,
-        is_processing=st.session_state.is_processing,
-        notifications=pending_browser_notifs,
-        browser_notifications_enabled=browser_notif_enabled,
-        key="voice_assistant_widget",
-    )
-
-    if pending_browser_notifs:
-        mark_browser_notifications_delivered(
-            [int(n["log_id"]) for n in pending_browser_notifs]
-        )
 
     if due_reminders:
         top_rem = due_reminders[0]
@@ -416,38 +499,182 @@ with left:
         r1, r2, r3, r4 = st.columns(4)
         with r1:
             if st.button("✅ Complete", key=f"rem_done_{top_rem['id']}"):
-                complete_task_db(top_rem["id"])
+                complete_task_db(top_rem["id"], user_id=current_user_id)
                 st.rerun()
         with r2:
             if st.button("⏰ 15m", key=f"rem_15_{top_rem['id']}"):
-                snooze_task_reminder(top_rem["id"], minutes=15, tz_name=tz_name)
+                snooze_task_reminder(
+                    top_rem["id"], minutes=15, tz_name=tz_name, user_id=current_user_id
+                )
                 st.rerun()
         with r3:
             if st.button("⏰ 30m", key=f"rem_30_{top_rem['id']}"):
-                snooze_task_reminder(top_rem["id"], minutes=30, tz_name=tz_name)
+                snooze_task_reminder(
+                    top_rem["id"], minutes=30, tz_name=tz_name, user_id=current_user_id
+                )
                 st.rerun()
         with r4:
             if st.button("⏰ 1h", key=f"rem_60_{top_rem['id']}"):
-                snooze_task_reminder(top_rem["id"], minutes=60, tz_name=tz_name)
+                snooze_task_reminder(
+                    top_rem["id"], minutes=60, tz_name=tz_name, user_id=current_user_id
+                )
                 st.rerun()
 
-    for msg in st.session_state.messages:
-        safe_content = html.escape(str(msg["content"]))
-        if msg["role"] == "user":
-            st.markdown(
-                f'<div class="user">👤 {safe_content}</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                f'<div class="bot">🤖 {safe_content}</div>',
-                unsafe_allow_html=True,
+    if st.session_state.messages:
+        chat_box = st.container(height=320, border=True)
+        with chat_box:
+            for msg in st.session_state.messages:
+                safe_content = html.escape(str(msg["content"]))
+                if msg["role"] == "user":
+                    st.markdown(
+                        f'<div class="user">👤 {safe_content}</div>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(
+                        f'<div class="bot">🤖 {safe_content}</div>',
+                        unsafe_allow_html=True,
+                    )
+    else:
+        st.info("Type a command on the left or click Speak Command on the right.")
+
+    # Inline Command Bar: Chat Box right next to Speak Command
+    chat_col, voice_col = st.columns([3, 2], vertical_alignment="top")
+
+    with chat_col:
+        with st.form("main_chat_form", clear_on_submit=True):
+            in_col, btn_col = st.columns([4, 1], vertical_alignment="center")
+            with in_col:
+                main_text = st.text_input(
+                    "Ask your AI agent...",
+                    placeholder="Type a task or command (e.g., Add a task tomorrow at 10 AM)...",
+                    disabled=st.session_state.is_processing,
+                    label_visibility="collapsed",
+                )
+            with btn_col:
+                main_send = st.form_submit_button(
+                    "Send",
+                    use_container_width=True,
+                    disabled=st.session_state.is_processing,
+                )
+        prompt = main_text if main_send and main_text.strip() else None
+
+    with voice_col:
+        voice_event = render_voice_assistant(
+            tts_text=st.session_state.last_tts_text,
+            tts_id=st.session_state.last_tts_id,
+            tts_enabled=tts_enabled,
+            tts_rate=tts_rate,
+            tts_voice=tts_voice,
+            is_processing=st.session_state.is_processing,
+            notifications=pending_browser_notifs,
+            browser_notifications_enabled=browser_notif_enabled,
+            key="voice_assistant_widget",
+        )
+
+    if pending_browser_notifs:
+        mark_browser_notifications_delivered(
+            [int(n["log_id"]) for n in pending_browser_notifs]
+        )
+
+    # ---------------- MANUAL TASK CREATION (NO AI REQUIRED) ---------------- #
+    with st.expander("➕ Quick Add Task (No AI Required)", expanded=False):
+        with st.form("manual_task_form", clear_on_submit=True):
+            m_title = st.text_input("Task Title *", placeholder="e.g., Study Python")
+            m_desc = st.text_input("Description (optional)", placeholder="Details...")
+            mc1, mc2, mc3 = st.columns(3)
+            with mc1:
+                m_due_date = st.date_input("Due Date", value=None)
+            with mc2:
+                m_due_time = st.time_input("Due Time", value=None)
+            with mc3:
+                m_priority = st.selectbox("Priority", ["medium", "high", "low"])
+            submitted_manual = st.form_submit_button("💾 Save Task Directly")
+
+        if submitted_manual:
+            if not m_title.strip():
+                st.warning("Please enter a task title.")
+            else:
+                res = save_task_direct(
+                    title=m_title.strip(),
+                    description=m_desc.strip(),
+                    due_date=m_due_date.strftime("%Y-%m-%d") if m_due_date else "",
+                    due_time=m_due_time.strftime("%H:%M") if m_due_time else "",
+                    priority=m_priority,
+                    request_id=f"manual-{st.session_state.manual_form_nonce}",
+                    tz_name=tz_name,
+                    user_id=current_user_id,
+                )
+                st.session_state.manual_form_nonce = str(uuid.uuid4())
+                saved = res["task"]
+                st.success(f"Saved directly: '{saved['title']}' (ID: {saved['id']})")
+                st.rerun()
+
+    # ---------------- AI ASSISTANT TESTING BOX ---------------- #
+    with st.expander("🧪 AI Assistant Testing (Chatbot + Voice)", expanded=False):
+        st.caption("Test task creation, listing, updates, fallback handling, and voice output independently.")
+
+        for tmsg in st.session_state.test_messages:
+            safe_t = html.escape(str(tmsg["content"]))
+            if tmsg["role"] == "user":
+                st.markdown(f'<div class="user">🧪 You: {safe_t}</div>', unsafe_allow_html=True)
+            else:
+                st.markdown(f'<div class="bot">🤖 AI: {safe_t}</div>', unsafe_allow_html=True)
+
+        with st.form("chatbot_test_form", clear_on_submit=True):
+            tc1, tc2 = st.columns([4, 1])
+            with tc1:
+                test_input = st.text_input(
+                    "Test Command",
+                    placeholder="e.g., Add a task to test ProductivityPal tomorrow",
+                    label_visibility="collapsed",
+                )
+            with tc2:
+                test_send = st.form_submit_button("Send", use_container_width=True)
+
+        if test_send and test_input.strip():
+            test_req_id = f"test-{uuid.uuid4()}"
+            st.session_state.test_messages.append({"role": "user", "content": test_input.strip()})
+            with st.spinner("Testing AI response..."):
+                test_res = agent_executor.invoke(
+                    {
+                        "input": test_input.strip(),
+                        "request_id": test_req_id,
+                        "chat_history": st.session_state.test_messages[:-1],
+                        "active_reminder_task_id": active_reminder_task_id,
+                        "user_id": current_user_id,
+                    }
+                )
+            st.session_state.test_messages.append({"role": "assistant", "content": test_res["output"]})
+            st.session_state.last_test_execution = test_res
+            st.rerun()
+
+        if st.session_state.last_test_execution:
+            exec_info = st.session_state.last_test_execution
+            if exec_info.get("ai_error"):
+                st.warning(f"Model Status: {exec_info['ai_error']}")
+            st.json(
+                {
+                    "intent": exec_info.get("intent"),
+                    "tool_executed": exec_info.get("tool_executed"),
+                    "task_id": exec_info.get("task_id"),
+                    "used_fallback": exec_info.get("used_fallback", False),
+                    "duplicate_guard": exec_info.get("duplicate", False),
+                }
             )
 
-    prompt = st.chat_input(
-        "Type or use the microphone above...",
-        disabled=st.session_state.is_processing,
-    )
+        vc1, vc2 = st.columns(2)
+        with vc1:
+            if st.button("🔊 Test Spoken Response (TTS)", key="test_tts_btn"):
+                sample_tts = "Voice output is working. You currently have " + str(pending) + " pending tasks."
+                st.session_state.last_tts_text = sample_tts
+                st.session_state.last_tts_id = f"tts-test-{uuid.uuid4()}"
+                st.rerun()
+        with vc2:
+            if st.button("🧹 Clear Test Box", key="clear_test_btn"):
+                st.session_state.test_messages = []
+                st.session_state.last_test_execution = None
+                st.rerun()
 
 # ================= RIGHT (DASHBOARD) ================= #
 
@@ -565,6 +792,7 @@ if incoming_text and incoming_request_id:
                             "pending_action": st.session_state.pending_action,
                             "pending_disambiguation": st.session_state.pending_disambiguation,
                             "active_reminder_task_id": active_reminder_task_id,
+                            "user_id": current_user_id,
                         }
                     )
             answer = response["output"]

@@ -14,13 +14,18 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from agents import TaskAgentExecutor
 from database import (
+    authenticate_user,
+    complete_task_db,
     create_task,
+    delete_task_db,
     get_due_reminders,
     get_pending_browser_notifications,
     get_task_counts,
     get_tasks,
     init_db,
     now_in_tz,
+    register_user,
+    save_task_direct,
 )
 from scheduler import run_reminder_cycle
 from tools import add_task, reset_request_context, set_request_context
@@ -382,6 +387,97 @@ class TaskManagerUpgradeTests(unittest.TestCase):
         self.assertEqual(len(get_tasks(completed=None, db_path=self.db_path)), 1)
         self.assertIn("ID:", first_msg)
         self.assertIn("already been committed", second_msg)
+
+    def test_11_save_task_direct_without_ai_and_idempotent(self) -> None:
+        first = save_task_direct(
+            title="Offline direct task",
+            due_date="2026-12-12",
+            priority="high",
+            request_id="direct-1",
+            db_path=self.db_path,
+        )
+        second = save_task_direct(
+            title="Offline direct task",
+            due_date="2026-12-12",
+            priority="high",
+            request_id="direct-1",
+            db_path=self.db_path,
+        )
+        self.assertTrue(first["created"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(len(get_tasks(completed=None, db_path=self.db_path)), 1)
+
+    def test_12_groq_rate_limit_fallback_saves_task_and_handles_chat(self) -> None:
+        class FailingLLM:
+            def invoke(self, _messages):
+                raise RuntimeError("Error code: 429 - rate_limit_exceeded")
+
+        failing_executor = TaskAgentExecutor(llm=FailingLLM(), db_path=self.db_path)
+
+        create_res = failing_executor.invoke(
+            {
+                "input": "Add a task to buy milk tomorrow",
+                "request_id": "fb-create-1",
+            }
+        )
+        self.assertTrue(create_res["used_fallback"])
+        self.assertEqual(create_res["tool_executed"], "create_task")
+        self.assertIn("rate limit", create_res["ai_error"].lower())
+        tasks = get_tasks(completed=False, db_path=self.db_path)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["title"], "buy milk")
+
+        chat_res = failing_executor.invoke(
+            {
+                "input": "Tell me a joke about programming",
+                "request_id": "fb-chat-1",
+            }
+        )
+        self.assertEqual(chat_res["intent"], "AI_UNAVAILABLE")
+        self.assertEqual(len(get_tasks(completed=None, db_path=self.db_path)), 1)
+
+    def test_13_user_auth_and_strict_task_isolation(self) -> None:
+        alice = register_user("alice", "secret123", db_path=self.db_path)
+        bob = register_user("bob", "hunter2", db_path=self.db_path)
+
+        with self.assertRaises(ValueError):
+            register_user("alice", "otherpass", db_path=self.db_path)
+
+        self.assertIsNotNone(authenticate_user("alice", "secret123", db_path=self.db_path))
+        self.assertIsNone(authenticate_user("alice", "wrongpass", db_path=self.db_path))
+
+        alice_task = save_task_direct(
+            "Alice private task",
+            request_id="alice-t1",
+            user_id=alice["id"],
+            db_path=self.db_path,
+        )["task"]
+        save_task_direct(
+            "Bob private task",
+            request_id="bob-t1",
+            user_id=bob["id"],
+            db_path=self.db_path,
+        )
+
+        # Bob only sees his own task
+        bob_tasks = get_tasks(completed=None, user_id=bob["id"], db_path=self.db_path)
+        self.assertEqual(len(bob_tasks), 1)
+        self.assertEqual(bob_tasks[0]["title"], "Bob private task")
+
+        # Bob cannot complete or delete Alice's task even by exact task ID
+        comp_attempt = complete_task_db(
+            alice_task["id"], user_id=bob["id"], db_path=self.db_path
+        )
+        del_attempt = delete_task_db(
+            alice_task["id"], user_id=bob["id"], db_path=self.db_path
+        )
+        self.assertFalse(comp_attempt["found"])
+        self.assertFalse(del_attempt["found"])
+
+        # Alice's task remains intact and pending
+        alice_tasks = get_tasks(completed=False, user_id=alice["id"], db_path=self.db_path)
+        self.assertEqual(len(alice_tasks), 1)
+        self.assertEqual(alice_tasks[0]["title"], "Alice private task")
 
 
 if __name__ == "__main__":
