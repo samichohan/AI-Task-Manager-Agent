@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; padding: 4px 0; background: transparent; color: #F9FAFB; }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: #111827;
+      border: 1px solid #374151;
+      border-radius: 14px;
+      padding: 12px 14px;
+    }
+    .btn {
+      border: none;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: transform 0.1s ease, background 0.2s ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-mic { background: #2563EB; color: #FFFFFF; }
+    .btn-mic.listening {
+      background: #DC2626;
+      animation: pulse 1.2s infinite;
+    }
+    .btn-stop { background: #374151; color: #F9FAFB; }
+    .btn-notif { background: #1F2937; color: #E5E7EB; border: 1px solid #4B5563; }
+    .status-pill {
+      margin-left: auto;
+      font-size: 13px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: #1F2937;
+      border: 1px solid #374151;
+      color: #D1D5DB;
+    }
+    .status-pill.listening { border-color: #EF4444; color: #FCA5A5; }
+    .status-pill.speaking { border-color: #10B981; color: #6EE7B7; }
+    .status-pill.processing { border-color: #3B82F6; color: #93C5FD; }
+    .transcript-preview {
+      width: 100%;
+      font-size: 13px;
+      color: #9CA3AF;
+      margin-top: 4px;
+      min-height: 18px;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.7); }
+      70% { box-shadow: 0 0 0 10px rgba(220, 38, 38, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0); }
+    }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <button id="micBtn" class="btn btn-mic" type="button">🎤 Speak Command</button>
+    <button id="stopSpeechBtn" class="btn btn-stop" type="button">⏹ Stop Speech</button>
+    <button id="notifBtn" class="btn btn-notif" type="button">🔔 Notifications</button>
+    <span id="statusPill" class="status-pill">🟢 Voice Ready</span>
+    <div id="preview" class="transcript-preview">Click "Speak Command" to talk to ProductivityPal.</div>
+  </div>
+
+  <script>
+    const micBtn = document.getElementById("micBtn");
+    const stopSpeechBtn = document.getElementById("stopSpeechBtn");
+    const notifBtn = document.getElementById("notifBtn");
+    const statusPill = document.getElementById("statusPill");
+    const preview = document.getElementById("preview");
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+    let isListening = false;
+    let isProcessing = false;
+
+    function sendMessageToStreamlit(type, data) {
+      window.parent.postMessage(
+        Object.assign({ isStreamlitMessage: true, type: type }, data),
+        "*"
+      );
+    }
+
+    function setHeight() {
+      sendMessageToStreamlit("streamlit:setFrameHeight", {
+        height: document.documentElement.scrollHeight + 4
+      });
+    }
+
+    function setStatus(label, mode) {
+      statusPill.textContent = label;
+      statusPill.className = "status-pill" + (mode ? " " + mode : "");
+    }
+
+    function generateEventId() {
+      if (window.crypto && window.crypto.randomUUID) {
+        return "voice-" + window.crypto.randomUUID();
+      }
+      return "voice-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    }
+
+    function cleanForSpeech(text) {
+      return String(text || "")
+        .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "")
+        .replace(/[*_`#]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    function speakText(text, ttsId, enabled, rate, preferredVoice) {
+      if (!enabled || !text || !("speechSynthesis" in window)) return;
+      const lastId = sessionStorage.getItem("pp_last_tts_id");
+      if (ttsId && lastId === ttsId) return;
+      if (ttsId) sessionStorage.setItem("pp_last_tts_id", ttsId);
+
+      const cleaned = cleanForSpeech(text);
+      if (!cleaned) return;
+
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(cleaned);
+      utter.rate = Math.min(2.0, Math.max(0.5, Number(rate) || 1.0));
+
+      const voices = window.speechSynthesis.getVoices();
+      if (preferredVoice && preferredVoice !== "default" && voices.length) {
+        const match = voices.find((v) => v.name === preferredVoice);
+        if (match) utter.voice = match;
+      }
+
+      utter.onstart = () => setStatus("🔊 Speaking...", "speaking");
+      utter.onend = () => {
+        if (!isListening && !isProcessing) setStatus("🟢 Voice Ready", "");
+      };
+      utter.onerror = () => {
+        if (!isListening && !isProcessing) setStatus("🟢 Voice Ready", "");
+      };
+
+      window.speechSynthesis.speak(utter);
+    }
+
+    function updateNotifButton() {
+      if (!("Notification" in window)) {
+        notifBtn.textContent = "🔕 Unsupported";
+        notifBtn.disabled = true;
+        return;
+      }
+      if (Notification.permission === "granted") {
+        notifBtn.textContent = "🔔 Notifications On";
+      } else if (Notification.permission === "denied") {
+        notifBtn.textContent = "🔕 Blocked in Browser";
+      } else {
+        notifBtn.textContent = "🔔 Enable Notifications";
+      }
+    }
+
+    function dispatchBrowserNotifications(items, enabled) {
+      if (!enabled || !Array.isArray(items) || !("Notification" in window)) return;
+      if (Notification.permission !== "granted") return;
+
+      items.forEach((item) => {
+        const key = "pp_notif_" + (item.dedupe_key || item.log_id);
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, "1");
+
+        const body = item.deadline
+          ? "Due: " + item.deadline + " (Priority: " + (item.priority || "medium") + ")"
+          : "This task reminder is due now.";
+        new Notification("⏰ ProductivityPal: " + item.title, {
+          body: body,
+          tag: item.dedupe_key || String(item.task_id)
+        });
+      });
+    }
+
+    if (!SpeechRecognition) {
+      micBtn.disabled = true;
+      micBtn.textContent = "🎤 Unsupported Browser";
+      setStatus("⚠️ Use Chrome/Edge for Voice", "");
+      preview.textContent = "Web Speech API is unavailable in this browser. Please type commands below.";
+    } else {
+      recognition = new SpeechRecognition();
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.lang = "en-US";
+
+      recognition.onstart = () => {
+        isListening = true;
+        micBtn.classList.add("listening");
+        micBtn.textContent = "🛑 Stop Listening";
+        setStatus("🎙️ Listening...", "listening");
+        preview.textContent = "Listening... speak your task command clearly.";
+      };
+
+      recognition.onresult = (event) => {
+        let interim = "";
+        let finalTranscript = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const t = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalTranscript += t;
+          } else {
+            interim += t;
+          }
+        }
+        if (interim) {
+          preview.textContent = "Heard: " + interim;
+        }
+        const cleaned = finalTranscript.trim();
+        if (cleaned.length >= 2) {
+          preview.textContent = "Recognized: \"" + cleaned + "\"";
+          setStatus("⏳ Processing...", "processing");
+          sendMessageToStreamlit("streamlit:setComponentValue", {
+            value: {
+              transcript: cleaned,
+              event_id: generateEventId(),
+              ts: Date.now()
+            }
+          });
+        }
+      };
+
+      recognition.onerror = (event) => {
+        isListening = false;
+        micBtn.classList.remove("listening");
+        micBtn.textContent = "🎤 Speak Command";
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setStatus("🔒 Mic Permission Denied", "");
+          preview.textContent = "Microphone access was denied. Allow mic permission in browser settings or type below.";
+        } else if (event.error === "no-speech") {
+          setStatus("🟢 Voice Ready", "");
+          preview.textContent = "No speech detected. Please try again.";
+        } else {
+          setStatus("⚠️ Mic Error: " + event.error, "");
+          preview.textContent = "Voice error (" + event.error + "). You can continue typing below.";
+        }
+      };
+
+      recognition.onend = () => {
+        isListening = false;
+        micBtn.classList.remove("listening");
+        micBtn.textContent = "🎤 Speak Command";
+        if (!isProcessing && !(window.speechSynthesis && window.speechSynthesis.speaking)) {
+          setStatus("🟢 Voice Ready", "");
+        }
+      };
+
+      micBtn.addEventListener("click", () => {
+        if (isProcessing) return;
+        if ("speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+        }
+        if (isListening) {
+          recognition.stop();
+        } else {
+          try {
+            recognition.start();
+          } catch (e) {
+            preview.textContent = "Microphone is busy. Please wait a moment.";
+          }
+        }
+      });
+    }
+
+    stopSpeechBtn.addEventListener("click", () => {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      if (!isListening && !isProcessing) {
+        setStatus("🟢 Voice Ready", "");
+      }
+    });
+
+    notifBtn.addEventListener("click", async () => {
+      if (!("Notification" in window)) return;
+      await Notification.requestPermission();
+      updateNotifButton();
+    });
+
+    window.addEventListener("message", (event) => {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      isProcessing = Boolean(args.is_processing);
+      micBtn.disabled = !SpeechRecognition || isProcessing;
+
+      if (isProcessing) {
+        setStatus("⏳ Processing...", "processing");
+      } else if (!isListening && !(window.speechSynthesis && window.speechSynthesis.speaking)) {
+        setStatus("🟢 Voice Ready", "");
+      }
+
+      updateNotifButton();
+      dispatchBrowserNotifications(
+        args.notifications || [],
+        args.browser_notifications_enabled !== false
+      );
+      speakText(
+        args.tts_text || "",
+        args.tts_id || "",
+        args.tts_enabled !== false,
+        args.tts_rate || 1.0,
+        args.tts_voice || "default"
+      );
+      setHeight();
+    });
+
+    updateNotifButton();
+    sendMessageToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    setHeight();
+  </script>
+</body>
+</html>

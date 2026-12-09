@@ -1,110 +1,253 @@
-import json
-import os
+"""Task management tools backed by SQLite with request-level idempotency."""
+
+from __future__ import annotations
+
+import contextvars
+import uuid
+from typing import Any
+
 from langchain.tools import tool
 
-# long term memory ----> simple file-based storage for tasks
-TASKS_FILE = "data/tasks.json"
-COMPLETED_TASKS_FILE = "data/completed_tasks.json"
+from database import (
+    DEFAULT_DB_PATH,
+    complete_task_db,
+    create_task,
+    delete_task_db,
+    find_task_by_query,
+    get_task_by_id,
+    get_tasks,
+    update_task_db,
+)
 
-# Helper function (read tasks from file)
-def load_tasks():
-    if not os.path.exists(TASKS_FILE):
-        return []
-    with open(TASKS_FILE, "r") as f:
-        return json.load(f)
-
-# Helper function (save tasks to file)
-def save_tasks(tasks):
-    with open(TASKS_FILE, "w") as f:
-        json.dump(tasks, f, indent=2)
-
-# tool 1: Add Task 
-@tool
-def add_task(task_description):
-    """Adds a new task to the task list. Input should be the task description."""
-    tasks = load_tasks()
-    new_task = {
-        "id": len(tasks) + 1,
-        "task": task_description,
-        "completed": False
-    }
-    tasks.append(new_task)
-    save_tasks(tasks)
-    return f"Task added successfully: '{task_description}' (ID: {new_task['id']})"
+_request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "current_request_id", default=None
+)
+_turn_mutated_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "turn_mutated", default=False
+)
+_db_path_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_db_path", default=DEFAULT_DB_PATH
+)
 
 
-#  TOOL 2: View Tasks 
-@tool
-def view_tasks(query):
-    """Shows all current tasks with their status. Use this when user asks to see/list their tasks."""
-    tasks = load_tasks()
-    
-    if not tasks:
-        return "No tasks found. Your task list is empty."
-    
-    result = "Here are your tasks:\n"
-    for t in tasks:
-        status = "Done" if t["completed"] else "Pending"
-        result += f"ID {t['id']}: {t['task']} [{status}]\n"
-    
+def set_request_context(
+    request_id: str | None, db_path: str = DEFAULT_DB_PATH
+) -> tuple[contextvars.Token, contextvars.Token, contextvars.Token]:
+    """Bind request_id, turn mutation flag, and db_path for the current execution."""
+    t1 = _request_id_var.set(request_id)
+    t2 = _turn_mutated_var.set(False)
+    t3 = _db_path_var.set(db_path)
+    return t1, t2, t3
+
+
+def reset_request_context(
+    tokens: tuple[contextvars.Token, contextvars.Token, contextvars.Token],
+) -> None:
+    """Restore previous request context."""
+    t1, t2, t3 = tokens
+    _request_id_var.reset(t1)
+    _turn_mutated_var.reset(t2)
+    _db_path_var.reset(t3)
+
+
+def format_task_line(t: dict[str, Any]) -> str:
+    """Format a single task dict into a readable line."""
+    status = "Done" if t.get("completed") else "Pending"
+    date_part = ""
+    if t.get("due_date"):
+        date_part = f" (Due: {t['due_date']} {t.get('due_time', '')})".replace(" )", ")")
+    elif t.get("deadline"):
+        date_part = f" (Deadline: {t['deadline']})"
+    prio = t.get("priority", "medium")
+    prio_part = f" [{prio.upper()}]" if prio and prio != "medium" else ""
+    desc_part = f" — {t['description']}" if t.get("description") else ""
+    return f"{t['task']}{date_part}{prio_part}{desc_part} [{status}] (ID: {t['id']})"
+
+
+def create_task_action(
+    task_description: str,
+    description: str = "",
+    deadline: str = "",
+    due_date: str = "",
+    due_time: str = "",
+    priority: str = "medium",
+    reminder_at: str = "",
+    request_id: str | None = None,
+    db_path: str | None = None,
+) -> dict[str, Any]:
+    """Deterministic task creation with turn-level and DB-level idempotency."""
+    active_req_id = request_id or _request_id_var.get() or str(uuid.uuid4())
+    active_db = db_path or _db_path_var.get()
+
+    result = create_task(
+        title=task_description,
+        description=description,
+        deadline=deadline,
+        due_date=due_date,
+        due_time=due_time,
+        priority=priority,
+        reminder_at=reminder_at,
+        request_id=active_req_id,
+        db_path=active_db,
+    )
+    _turn_mutated_var.set(True)
     return result
 
-# TOOL 3: Complete Task
-def load_completed_tasks():
-    if not os.path.exists(COMPLETED_TASKS_FILE):
-        return []
-    try:
-        with open(COMPLETED_TASKS_FILE, "r") as f:
-            content = f.read().strip()
-            if not content:
-                return []
-            return json.loads(content)
-    except json.JSONDecodeError:
-        return []
 
-def save_completed_tasks(tasks):
-    with open(COMPLETED_TASKS_FILE, "w") as f:
-        json.dump(tasks, f, indent=2)
-
- 
 @tool
-def complete_task(task_id):
-    """Marks a task as completed and moves it to completed tasks history. Input should be the task ID number."""
-    tasks = load_tasks()
-    
+def add_task(task_description: str, request_id: str | None = None) -> str:
+    """Create a single new task in the database."""
+    if _turn_mutated_var.get():
+        return "A task mutation has already been committed for this request. Do not call add_task again."
+
+    active_req_id = _request_id_var.get() or request_id or str(uuid.uuid4())
     try:
-        task_id = int(task_id)
+        res = create_task_action(
+            task_description=task_description,
+            request_id=active_req_id,
+        )
+        task = res.get("task")
+        if res.get("duplicate"):
+            if task:
+                return f"Task already exists for this request: '{task['task']}' (ID: {task['id']})"
+            return f"Request {active_req_id} was already processed."
+        return (
+            f"Task added successfully: '{task['task']}' "
+            f"(ID: {task['id']}, Request ID: {res['request_id']})"
+        )
+    except Exception as exc:
+        return f"Failed to add task: {exc}"
+
+
+@tool
+def view_tasks(query: str = "") -> str:
+    """View active/pending tasks, optionally filtered by keyword or deadline."""
+    active_db = _db_path_var.get()
+    q = (query or "").strip()
+    deadline_filter = q if q.lower() in {"today", "tomorrow"} else None
+    search = None if deadline_filter or q.lower() in {"", "all", "active", "pending"} else q
+
+    tasks = get_tasks(
+        completed=False,
+        deadline_filter=deadline_filter,
+        search=search,
+        db_path=active_db,
+    )
+    if not tasks:
+        return "No active tasks found. Your task list is empty."
+    lines = ["Here are your active tasks:"]
+    lines.extend(format_task_line(t) for t in tasks)
+    return "\n".join(lines)
+
+
+@tool
+def complete_task(task_id: str) -> str:
+    """Mark a task as completed by its numeric ID."""
+    if _turn_mutated_var.get():
+        return "A task mutation has already been committed for this request."
+
+    active_db = _db_path_var.get()
+    active_req_id = _request_id_var.get()
+    try:
+        numeric_id = int(str(task_id).strip())
     except ValueError:
-        return "Please provide a valid task ID number."
-    
-    for t in tasks:
-        if t["id"] == task_id:
-            # Remove from Active list
-            tasks.remove(t)
-            save_tasks(tasks)
-            
-            # Add to Completed list
-            t["completed"] = True
-            completed = load_completed_tasks()
-            completed.append(t)
-            save_completed_tasks(completed)
-            
-            return f"Task ID {task_id} completed and moved to history: '{t['task']}'"
-    
-    return f"Task ID {task_id} not found."
+        return "Please provide a valid numeric task ID."
+
+    res = complete_task_db(numeric_id, request_id=active_req_id, db_path=active_db)
+    if not res["found"]:
+        return f"Task ID {numeric_id} not found."
+    _turn_mutated_var.set(True)
+    task = res["task"]
+    return f"Task ID {numeric_id} marked as completed: '{task['task']}'"
 
 
-# TOOL 4: View Completed Tasks 
 @tool
-def view_completed_tasks(query):
-    """Shows all completed tasks history. Use this when user asks to see completed/done/finished tasks."""
-    completed = load_completed_tasks()
-    
+def update_task(
+    task_id: int | str,
+    title: str | None = None,
+    description: str | None = None,
+    deadline: str | None = None,
+) -> str:
+    """Update an existing task's title, description, or deadline by ID."""
+    if _turn_mutated_var.get():
+        return "A task mutation has already been committed for this request."
+
+    active_db = _db_path_var.get()
+    active_req_id = _request_id_var.get()
+    try:
+        numeric_id = int(str(task_id).strip())
+    except ValueError:
+        found = find_task_by_query(str(task_id), completed=False, db_path=active_db)
+        if not found:
+            return f"Could not find task matching '{task_id}'."
+        numeric_id = found["id"]
+
+    res = update_task_db(
+        numeric_id,
+        title=title,
+        description=description,
+        deadline=deadline,
+        request_id=active_req_id,
+        db_path=active_db,
+    )
+    if not res["found"]:
+        return f"Task ID {numeric_id} not found."
+    _turn_mutated_var.set(True)
+    return f"Updated task {numeric_id}: {format_task_line(res['task'])}"
+
+
+@tool
+def delete_task(task_id: str) -> str:
+    """Delete a task by its numeric ID."""
+    if _turn_mutated_var.get():
+        return "A task mutation has already been committed for this request."
+
+    active_db = _db_path_var.get()
+    active_req_id = _request_id_var.get()
+    try:
+        numeric_id = int(str(task_id).strip())
+    except ValueError:
+        return "Please provide a valid numeric task ID."
+
+    res = delete_task_db(numeric_id, request_id=active_req_id, db_path=active_db)
+    if not res["found"]:
+        return f"Task ID {numeric_id} not found."
+    _turn_mutated_var.set(True)
+    return f"Deleted task ID {numeric_id}: '{res['task']['task']}'"
+
+
+@tool
+def view_completed_tasks(query: str = "") -> str:
+    """View completed tasks history."""
+    active_db = _db_path_var.get()
+    completed = get_tasks(completed=True, db_path=active_db)
     if not completed:
         return "No completed tasks yet."
-    
-    result = "Here are your completed tasks:\n"
-    for t in completed:
-        result += f"ID {t['id']}: {t['task']} Done\n"
-    
-    return result
+    lines = ["Here are your completed tasks:"]
+    lines.extend(format_task_line(t) for t in completed)
+    return "\n".join(lines)
+
+
+def load_tasks(db_path: str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+    return get_tasks(completed=False, db_path=db_path)
+
+
+def load_completed_tasks(db_path: str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+    return get_tasks(completed=True, db_path=db_path)
+
+
+__all__ = [
+    "add_task",
+    "view_tasks",
+    "complete_task",
+    "update_task",
+    "delete_task",
+    "view_completed_tasks",
+    "create_task_action",
+    "format_task_line",
+    "get_task_by_id",
+    "set_request_context",
+    "reset_request_context",
+    "load_tasks",
+    "load_completed_tasks",
+]

@@ -1,17 +1,36 @@
-from agent import agent_executor
+"""CLI entry point for ProductivityPal."""
 
-def run():
-    print(" ProductivityPal Started! (type 'exit' to quit)\n")
-    
+import uuid
+
+from agents import agent_executor
+
+
+def run() -> None:
+    print("ProductivityPal Started! (type 'exit' to quit)\n")
+    history = []
+
     while True:
-        user_input = input("You: ")
-        
+        user_input = input("You: ").strip()
+
         if user_input.lower() == "exit":
             print("Goodbye!")
             break
-        
-        response = agent_executor.invoke({"input": user_input})
-        print(f"\nBot: {response['output']}\n")
+
+        if not user_input:
+            continue
+
+        response = agent_executor.invoke(
+            {
+                "input": user_input,
+                "request_id": str(uuid.uuid4()),
+                "chat_history": history,
+            }
+        )
+        answer = response["output"]
+        history.append({"role": "user", "content": user_input})
+        history.append({"role": "assistant", "content": answer})
+        print(f"\nBot: {answer}\n")
+
 
 if __name__ == "__main__":
     run()
